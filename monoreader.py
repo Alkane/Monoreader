@@ -23,6 +23,9 @@ from PySide6.QtWidgets import (
     QSplitter,
     QListWidget,
     QListWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QAbstractItemView,
     QTextBrowser,
     QToolBar,
     QPushButton,
@@ -33,6 +36,11 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QWidget,
     QSizePolicy,
+    QMenu,
+    QDialog,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLineEdit,
 )
 
 warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
@@ -79,12 +87,47 @@ QPushButton:hover {{
 QPushButton:pressed {{
     background-color: {COLORS['bg_dark']};
 }}
+QPushButton::menu-indicator {{
+    width: 0px;
+}}
+QTreeWidget {{
+    background-color: {COLORS['bg_dark']};
+    color: {COLORS['fg_bright']};
+    border: none;
+    font-family: "Courier New";
+    font-size: 15px;
+    outline: none;
+}}
+QTreeWidget::item {{
+    padding: 4px 4px;
+    border-bottom: 1px solid {COLORS['border']};
+}}
+QTreeWidget::item:selected {{
+    background-color: {COLORS['bg_highlight']};
+    color: {COLORS['fg_white']};
+}}
+QTreeWidget::item:hover {{
+    background-color: {COLORS['bg_mid']};
+}}
+QTreeWidget::branch {{
+    background-color: {COLORS['bg_dark']};
+}}
+QTreeWidget::branch:has-children:!has-siblings:closed,
+QTreeWidget::branch:closed:has-children:has-siblings {{
+    image: none;
+    border-image: none;
+}}
+QTreeWidget::branch:open:has-children:!has-siblings,
+QTreeWidget::branch:open:has-children:has-siblings {{
+    image: none;
+    border-image: none;
+}}
 QListWidget {{
     background-color: {COLORS['bg_dark']};
     color: {COLORS['fg_bright']};
     border: none;
     font-family: "Courier New";
-    font-size: 11px;
+    font-size: 15px;
     outline: none;
 }}
 QListWidget::item {{
@@ -144,6 +187,32 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
 QScrollBar:horizontal {{
     height: 0;
 }}
+QMenu {{
+    background-color: {COLORS['bg_mid']};
+    color: {COLORS['fg_bright']};
+    border: 1px solid {COLORS['border']};
+    font-family: "Courier New";
+    font-size: 11px;
+    padding: 4px 0;
+}}
+QMenu::item {{
+    padding: 5px 20px;
+}}
+QMenu::item:selected {{
+    background-color: {COLORS['bg_highlight']};
+}}
+QDialog {{
+    background-color: {COLORS['bg_dark']};
+    color: {COLORS['fg_bright']};
+}}
+QLineEdit {{
+    background-color: {COLORS['bg_mid']};
+    color: {COLORS['fg_bright']};
+    border: 1px solid {COLORS['border']};
+    padding: 5px 8px;
+    font-family: "Courier New";
+    font-size: 11px;
+}}
 """
 
 # HTML template for article content
@@ -153,7 +222,7 @@ body {{
     background-color: {bg};
     color: {fg};
     font-family: "Courier New", monospace;
-    font-size: 13px;
+    font-size: 16px;
     line-height: 1.7;
     padding: 8px;
 }}
@@ -412,6 +481,198 @@ class ContentWorker(QThread):
         self.content_ready.emit(link, html)
 
 
+class FeedTreeWidget(QTreeWidget):
+    """QTreeWidget subclass with drag-and-drop support for rearranging feeds/folders."""
+    item_moved = Signal()  # emitted after a successful move
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDropIndicatorShown(True)
+        self.setDragDropMode(QAbstractItemView.InternalMove)
+        self.setDefaultDropAction(Qt.MoveAction)
+        self.setExpandsOnDoubleClick(False)
+        self.itemClicked.connect(self._toggle_folder_on_click)
+        self._drag_start_pos = None
+        self._drag_start_item = None
+
+    def _toggle_folder_on_click(self, item, column):
+        if item.data(0, Qt.UserRole + 1) == "folder":
+            item.setExpanded(not item.isExpanded())
+
+    def _get_item_path(self, item):
+        path = []
+        while item:
+            path.insert(0, item.data(0, Qt.UserRole))
+            item = item.parent()
+        return path
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            item = self.itemAt(event.position().toPoint())
+            mods = event.modifiers()
+            if item and item.isSelected() and not (mods & (Qt.ControlModifier | Qt.ShiftModifier)):
+                # Clicking an already-selected item without modifiers:
+                # defer selection change so drag can initiate first
+                self._drag_start_pos = event.position().toPoint()
+                self._drag_start_item = item
+                return
+        self._drag_start_pos = None
+        self._drag_start_item = None
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_start_pos is not None and (event.buttons() & Qt.LeftButton):
+            dist = (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+            if dist >= QApplication.startDragDistance():
+                self._drag_start_pos = None
+                self.startDrag(Qt.MoveAction)
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_start_pos is not None:
+            # No drag happened — do a normal click (select only this item)
+            item = self._drag_start_item
+            self._drag_start_pos = None
+            self._drag_start_item = None
+            if item:
+                self.clearSelection()
+                item.setSelected(True)
+                self.setCurrentItem(item)
+                if item.data(0, Qt.UserRole + 1) == "folder":
+                    item.setExpanded(not item.isExpanded())
+            return
+        super().mouseReleaseEvent(event)
+
+    def dropEvent(self, event):
+        self._drag_start_item = None
+        self._drag_start_pos = None
+
+        # Collect all selected items' paths
+        selected = self.selectedItems()
+        if not selected:
+            event.ignore()
+            return
+
+        source_paths = [self._get_item_path(item) for item in selected]
+
+        target_item = self.itemAt(event.position().toPoint())
+
+        if target_item:
+            target_path = self._get_item_path(target_item)
+            target_type = target_item.data(0, Qt.UserRole + 1)
+
+            # If dropping onto a feed, use its parent folder as destination
+            if target_type == "feed":
+                target_path = target_path[:-1]
+
+            # Validate: no dragged item should be an ancestor of the target
+            for sp in source_paths:
+                if target_path[:len(sp)] == sp:
+                    event.ignore()
+                    return
+
+            # Filter out items already in the target folder
+            source_paths = [sp for sp in source_paths if sp[:-1] != target_path]
+        else:
+            # Dropped on empty area — move to root level
+            target_path = []
+            source_paths = [sp for sp in source_paths if len(sp) > 1]
+
+        if not source_paths:
+            event.ignore()
+            return
+
+        # Signal the main window to handle the data model move
+        self._pending_move = (source_paths, target_path)
+        event.setDropAction(Qt.IgnoreAction)
+        event.ignore()
+        self.item_moved.emit()
+
+
+class AddFolderDialog(QDialog):
+    """Simple modal dialog for creating a new folder."""
+
+    def __init__(self, parent=None, existing_names=None):
+        super().__init__(parent)
+        self.setWindowTitle("Add Folder")
+        self.setMinimumWidth(300)
+        self.existing_names = existing_names or []
+
+        layout = QVBoxLayout(self)
+
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("Folder name")
+        layout.addWidget(self.name_input)
+
+        btn_layout = QHBoxLayout()
+        btn_create = QPushButton("Create")
+        btn_create.clicked.connect(self._validate_and_accept)
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        btn_layout.addWidget(btn_create)
+        btn_layout.addWidget(btn_cancel)
+        layout.addLayout(btn_layout)
+
+        self.name_input.returnPressed.connect(self._validate_and_accept)
+
+    def _validate_and_accept(self):
+        name = self.name_input.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Invalid Name", "Folder name cannot be empty.")
+            return
+        if name in self.existing_names:
+            QMessageBox.warning(self, "Duplicate Name", f'"{name}" already exists at this level.')
+            return
+        self.accept()
+
+    def get_name(self):
+        return self.name_input.text().strip()
+
+
+class RenameDialog(QDialog):
+    """Simple modal dialog for renaming a folder or feed."""
+
+    def __init__(self, parent=None, current_name="", existing_names=None):
+        super().__init__(parent)
+        self.setWindowTitle("Rename")
+        self.setMinimumWidth(300)
+        self.existing_names = existing_names or []
+
+        layout = QVBoxLayout(self)
+
+        self.name_input = QLineEdit()
+        self.name_input.setText(current_name)
+        self.name_input.selectAll()
+        layout.addWidget(self.name_input)
+
+        btn_layout = QHBoxLayout()
+        btn_ok = QPushButton("Rename")
+        btn_ok.clicked.connect(self._validate_and_accept)
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        btn_layout.addWidget(btn_ok)
+        btn_layout.addWidget(btn_cancel)
+        layout.addLayout(btn_layout)
+
+        self.name_input.returnPressed.connect(self._validate_and_accept)
+
+    def _validate_and_accept(self):
+        name = self.name_input.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Invalid Name", "Name cannot be empty.")
+            return
+        if name in self.existing_names:
+            QMessageBox.warning(self, "Duplicate Name", f'"{name}" already exists at this level.')
+            return
+        self.accept()
+
+    def get_name(self):
+        return self.name_input.text().strip()
+
+
 # --- Main Window ---
 
 class MonoReader(QMainWindow):
@@ -420,9 +681,9 @@ class MonoReader(QMainWindow):
         self.setWindowTitle("MonoReader")
         self.resize(1200, 800)
 
-        self.feeds = {}
+        self.feeds = {}  # Hierarchical folder structure
         self.current_entries = []
-        self.currently_selected_feed_title = None
+        self._selected_items = []  # list of (path_list, is_folder) tuples
         self.currently_selected_article_link = None
         self._icon_cache = {}  # feed title -> QIcon
 
@@ -434,9 +695,12 @@ class MonoReader(QMainWindow):
         # All workers tracked for cleanup on close
         self._workers = []
 
+        # Target folder path for new feeds being added
+        self._pending_feed_folder_path = None
+
         self._setup_ui()
         self._load_data()
-        self._update_feed_list()
+        self._update_feed_tree()
         self._update_unread_label()
 
         # Auto-refresh timer (5 minutes)
@@ -466,13 +730,11 @@ class MonoReader(QMainWindow):
         toolbar.setIconSize(QSize(16, 16))
         self.addToolBar(toolbar)
 
-        btn_add = QPushButton("+ Add Feed")
-        btn_add.clicked.connect(self.add_feed_url)
+        btn_add = QPushButton("+")
+        btn_add.setFixedWidth(36)
+        btn_add.clicked.connect(self._show_add_menu)
         toolbar.addWidget(btn_add)
-
-        btn_opml = QPushButton("Import OPML")
-        btn_opml.clicked.connect(self.import_opml)
-        toolbar.addWidget(btn_opml)
+        self._btn_add = btn_add
 
         btn_refresh = QPushButton("Refresh All")
         btn_refresh.clicked.connect(self.refresh_all)
@@ -497,12 +759,20 @@ class MonoReader(QMainWindow):
         splitter = QSplitter(Qt.Horizontal)
         self.setCentralWidget(splitter)
 
-        self.feed_list = QListWidget()
-        self.feed_list.setIconSize(QSize(16, 16))
-        self.feed_list.currentItemChanged.connect(self._on_feed_selected)
-        splitter.addWidget(self.feed_list)
+        self.feed_tree = FeedTreeWidget()
+        self.feed_tree.setHeaderHidden(True)
+        self.feed_tree.setIconSize(QSize(22, 22))
+        self.feed_tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.feed_tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
+        self.feed_tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.feed_tree.customContextMenuRequested.connect(self._show_context_menu)
+        self.feed_tree.itemExpanded.connect(self._on_folder_expanded)
+        self.feed_tree.itemCollapsed.connect(self._on_folder_collapsed)
+        self.feed_tree.item_moved.connect(self._on_item_moved)
+        splitter.addWidget(self.feed_tree)
 
         self.article_list = QListWidget()
+        self.article_list.setWordWrap(True)
         self.article_list.currentItemChanged.connect(self._on_article_selected)
         splitter.addWidget(self.article_list)
 
@@ -520,6 +790,13 @@ class MonoReader(QMainWindow):
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("Ready.")
 
+    def _show_add_menu(self):
+        menu = QMenu(self)
+        menu.addAction("Add Feed", self.add_feed_url)
+        menu.addAction("Add Folder", self.add_folder)
+        menu.addAction("Import OPML", self.import_opml)
+        menu.exec(self._btn_add.mapToGlobal(self._btn_add.rect().bottomLeft()))
+
     # --- Thread Management ---
 
     def _start_worker(self, worker):
@@ -536,50 +813,165 @@ class MonoReader(QMainWindow):
                 w.wait(3000)
         event.accept()
 
+    # --- Hierarchical Data Helpers ---
+
+    def _iter_all_feeds(self, node=None, path=None):
+        """Yield (path_list, feed_data) for every feed recursively."""
+        if node is None:
+            node = self.feeds
+        if path is None:
+            path = []
+        for name, data in node.items():
+            current_path = path + [name]
+            if data.get("type") == "folder":
+                yield from self._iter_all_feeds(data.get("children", {}), current_path)
+            else:
+                yield current_path, data
+
+    def _iter_all_folders(self, node=None, path=None):
+        """Yield (path_list, folder_data) for every folder recursively."""
+        if node is None:
+            node = self.feeds
+        if path is None:
+            path = []
+        for name, data in node.items():
+            if data.get("type") == "folder":
+                current_path = path + [name]
+                yield current_path, data
+                yield from self._iter_all_folders(data.get("children", {}), current_path)
+
+    def _find_feed_by_title(self, title):
+        """Return (path_list, feed_data) for the first feed matching title, or None."""
+        for path, data in self._iter_all_feeds():
+            if path[-1] == title:
+                return path, data
+        return None
+
+    def _get_node(self, path_list):
+        """Navigate to a folder/feed by path list. Returns the dict or None."""
+        node = self.feeds
+        for i, name in enumerate(path_list):
+            if name not in node:
+                return None
+            if i < len(path_list) - 1:
+                entry = node[name]
+                if entry.get("type") == "folder":
+                    node = entry.get("children", {})
+                else:
+                    return None
+            else:
+                return node[name]
+        return None
+
+    def _get_parent_node(self, path_list):
+        """Return the parent dict (children dict of parent folder, or self.feeds for root)."""
+        if not path_list:
+            return self.feeds
+        parent_path = path_list[:-1]
+        if not parent_path:
+            return self.feeds
+        parent = self._get_node(parent_path)
+        if parent and parent.get("type") == "folder":
+            return parent.get("children", {})
+        return self.feeds
+
+    def _get_selected_folder_path(self):
+        """Return path list of currently selected folder, or parent folder if feed is selected."""
+        if not self._selected_items:
+            return []
+        # Use the first selected item
+        path, is_folder = self._selected_items[0]
+        if is_folder:
+            return path
+        return path[:-1]
+
+    def _count_unread(self, node=None):
+        """Count total unread articles in a node (folder or feed)."""
+        if node is None:
+            node = self.feeds
+        if node.get("type") == "folder":
+            total = 0
+            for child in node.get("children", {}).values():
+                total += self._count_unread(child)
+            return total
+        # It's a feed
+        return sum(1 for v in node.get("read_status", {}).values() if not v)
+
     # --- Data I/O ---
 
     def _load_data(self):
         if not os.path.exists(DATA_FILE):
+            self._ensure_uncategorized()
             return
         try:
             with open(DATA_FILE, "r") as f:
                 data = json.load(f)
             loaded_feeds = data.get("feeds", {})
-            for title, feed_data in loaded_feeds.items():
-                if isinstance(feed_data, str):
-                    self.feeds[title] = {
-                        "url": feed_data,
-                        "entries": [],
-                        "read_status": {},
-                    }
-                elif isinstance(feed_data, dict):
-                    # Handle legacy "articles" key migration
-                    if "articles" in feed_data:
-                        read_status = {
-                            k: v.get("read", False)
-                            for k, v in feed_data["articles"].items()
+
+            # Detect if this is the new hierarchical format or old flat format
+            is_hierarchical = any(
+                isinstance(v, dict) and v.get("type") in ("folder", "feed")
+                for v in loaded_feeds.values()
+            )
+
+            if is_hierarchical:
+                self.feeds = loaded_feeds
+            else:
+                # Migrate flat format: wrap all feeds in "Uncategorized" folder
+                children = {}
+                for title, feed_data in loaded_feeds.items():
+                    if isinstance(feed_data, str):
+                        children[title] = {
+                            "type": "feed",
+                            "url": feed_data,
+                            "entries": [],
+                            "read_status": {},
                         }
-                    else:
-                        read_status = feed_data.get("read_status", {})
-                    self.feeds[title] = {
-                        "url": feed_data.get("url", ""),
-                        "entries": feed_data.get("entries", []),
-                        "read_status": read_status,
-                        "icon": feed_data.get("icon", ""),
+                    elif isinstance(feed_data, dict):
+                        if "articles" in feed_data:
+                            read_status = {
+                                k: v.get("read", False)
+                                for k, v in feed_data["articles"].items()
+                            }
+                        else:
+                            read_status = feed_data.get("read_status", {})
+                        children[title] = {
+                            "type": "feed",
+                            "url": feed_data.get("url", ""),
+                            "entries": feed_data.get("entries", []),
+                            "read_status": read_status,
+                            "icon": feed_data.get("icon", ""),
+                        }
+                self.feeds = {
+                    "Uncategorized": {
+                        "type": "folder",
+                        "expanded": True,
+                        "children": children,
                     }
+                }
         except Exception as e:
             print(f"Error loading data: {e}")
 
+        self._ensure_uncategorized()
+
+    def _ensure_uncategorized(self):
+        """Ensure an 'Uncategorized' folder exists at the root."""
+        if "Uncategorized" not in self.feeds:
+            self.feeds["Uncategorized"] = {
+                "type": "folder",
+                "expanded": True,
+                "children": {},
+            }
+
     def _save_data(self):
         try:
-            feeds_to_save = {}
-            for title, data in self.feeds.items():
-                feeds_to_save[title] = {
-                    k: v for k, v in data.items() if k != "logo_photo"
-                }
+            # Strip temporary _source_path keys from entries before saving
+            for _, feed_data in self._iter_all_feeds():
+                for entry in feed_data.get("entries", []):
+                    entry.pop("_source_path", None)
             tmp_path = DATA_FILE + ".tmp"
             with open(tmp_path, "w") as f:
-                json.dump({"feeds": feeds_to_save, "theme": "Sepia Dark"}, f)
+                json.dump({"feeds": self.feeds, "theme": "Sepia Dark"}, f)
             os.replace(tmp_path, DATA_FILE)
         except Exception as e:
             print(f"Error saving data: {e}")
@@ -594,25 +986,82 @@ class MonoReader(QMainWindow):
         if ok and url.strip():
             url = url.strip()
             self.statusBar().showMessage(f"Adding feed: {url}")
+            self._pending_feed_folder_path = self._get_selected_folder_path()
             self._feed_worker = FeedWorker(url)
             self._feed_worker.feed_updated.connect(self._on_new_feed_added)
             self._start_worker(self._feed_worker)
 
     def _on_new_feed_added(self, title, entries, url, icon_data):
-        if title in self.feeds:
+        # Check if feed already exists anywhere
+        if self._find_feed_by_title(title):
             self.statusBar().showMessage(f"Feed already exists: {title}")
             return
+
         icon_b64 = base64.b64encode(icon_data).decode("ascii") if icon_data else ""
-        self.feeds[title] = {
+        feed_dict = {
+            "type": "feed",
             "url": url,
             "entries": entries,
             "read_status": {e.get("link"): False for e in entries if e.get("link")},
             "icon": icon_b64,
         }
-        self._update_feed_list()
+
+        # Insert into selected folder (or Uncategorized)
+        folder_path = self._pending_feed_folder_path or []
+        self._insert_into_folder(folder_path, title, feed_dict)
+        self._pending_feed_folder_path = None
+
+        self._update_feed_tree()
         self._update_unread_label()
         self._schedule_save()
         self.statusBar().showMessage(f"Added: {title}")
+
+    def _insert_into_folder(self, folder_path, name, node_dict):
+        """Insert a feed or folder dict at the given folder path."""
+        if not folder_path:
+            # Insert into Uncategorized
+            self.feeds["Uncategorized"]["children"][name] = node_dict
+            return
+        target = self._get_node(folder_path)
+        if target and target.get("type") == "folder":
+            target.setdefault("children", {})[name] = node_dict
+        else:
+            # Fallback to Uncategorized
+            self.feeds["Uncategorized"]["children"][name] = node_dict
+
+    def add_folder(self):
+        """Show dialog to create a new folder at the selected location."""
+        folder_path = self._get_selected_folder_path()
+        if folder_path:
+            parent = self._get_node(folder_path)
+            if parent and parent.get("type") == "folder":
+                existing = list(parent.get("children", {}).keys())
+            else:
+                existing = list(self.feeds.keys())
+                folder_path = []
+        else:
+            existing = list(self.feeds.keys())
+
+        dialog = AddFolderDialog(self, existing)
+        if dialog.exec() == QDialog.Accepted:
+            name = dialog.get_name()
+            folder_dict = {
+                "type": "folder",
+                "expanded": True,
+                "children": {},
+            }
+            if folder_path:
+                target = self._get_node(folder_path)
+                if target and target.get("type") == "folder":
+                    target.setdefault("children", {})[name] = folder_dict
+                else:
+                    self.feeds[name] = folder_dict
+            else:
+                self.feeds[name] = folder_dict
+
+            self._update_feed_tree()
+            self._schedule_save()
+            self.statusBar().showMessage(f"Created folder: {name}")
 
     def import_opml(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -622,30 +1071,65 @@ class MonoReader(QMainWindow):
             return
         try:
             tree = ET.parse(path)
-            count = 0
-            for outline in tree.findall(".//outline"):
-                url = outline.get("xmlUrl") or outline.get("url")
-                if url:
-                    title = outline.get("title") or outline.get("text") or url
-                    if title not in self.feeds:
-                        self.feeds[title] = {
-                            "url": url,
-                            "entries": [],
-                            "read_status": {},
-                        }
-                        count += 1
-            self._update_feed_list()
+            count = self._import_opml_outlines(
+                tree.findall(".//body/outline") or tree.findall(".//outline"),
+                self.feeds,
+            )
+            self._ensure_uncategorized()
+            self._update_feed_tree()
             self._schedule_save()
             self.statusBar().showMessage(f"Imported {count} feeds from OPML")
             self.refresh_all()
         except Exception as e:
             QMessageBox.warning(self, "Import Error", f"Failed to parse OPML:\n{e}")
 
+    def _import_opml_outlines(self, outlines, target_dict):
+        """Recursively import OPML outlines into target_dict. Returns count of feeds added."""
+        count = 0
+        for outline in outlines:
+            url = outline.get("xmlUrl") or outline.get("url")
+            title = outline.get("title") or outline.get("text") or url
+
+            children = outline.findall("outline")
+            if url:
+                # It's a feed
+                if not self._find_feed_by_title(title):
+                    target_dict[title] = {
+                        "type": "feed",
+                        "url": url,
+                        "entries": [],
+                        "read_status": {},
+                    }
+                    count += 1
+            elif children:
+                # It's a folder
+                if title not in target_dict:
+                    target_dict[title] = {
+                        "type": "folder",
+                        "expanded": True,
+                        "children": {},
+                    }
+                folder_node = target_dict[title]
+                if folder_node.get("type") == "folder":
+                    count += self._import_opml_outlines(
+                        children, folder_node.setdefault("children", {})
+                    )
+        return count
+
     def refresh_all(self):
         if self._refresh_worker and self._refresh_worker.isRunning():
             return
         self.statusBar().showMessage("Refreshing all feeds...")
-        self._refresh_worker = BulkRefreshWorker(self.feeds)
+
+        # Flatten all feeds for BulkRefreshWorker
+        flat_feeds = {}
+        self._refresh_title_to_path = {}
+        for feed_path, feed_data in self._iter_all_feeds():
+            title = feed_path[-1]
+            flat_feeds[title] = feed_data
+            self._refresh_title_to_path[title] = feed_path
+
+        self._refresh_worker = BulkRefreshWorker(flat_feeds)
         self._refresh_worker.feed_updated.connect(self._on_feed_updated)
         self._refresh_worker.progress.connect(self._on_refresh_progress)
         self._refresh_worker.finished_all.connect(self._on_refresh_complete)
@@ -653,22 +1137,42 @@ class MonoReader(QMainWindow):
         self._next_refresh_time = time.time() + 300
 
     def _on_feed_updated(self, title, entries, icon_data):
-        if title not in self.feeds or not entries:
+        if not entries:
             return
+        # Find the feed by title in the hierarchy
+        feed_path = self._refresh_title_to_path.get(title)
+        if not feed_path:
+            result = self._find_feed_by_title(title)
+            if not result:
+                return
+            feed_path = result[0]
+
+        feed_data = self._get_node(feed_path)
+        if not feed_data or feed_data.get("type") == "folder":
+            return
+
         if icon_data:
-            self.feeds[title]["icon"] = base64.b64encode(icon_data).decode("ascii")
+            feed_data["icon"] = base64.b64encode(icon_data).decode("ascii")
             self._icon_cache.pop(title, None)
-        existing_links = set(self.feeds[title].get("read_status", {}).keys())
-        self.feeds[title]["entries"] = entries
+
+        existing_links = set(feed_data.get("read_status", {}).keys())
+        feed_data["entries"] = entries
         for entry in entries:
             link = entry.get("link")
             if link and link not in existing_links:
-                self.feeds[title]["read_status"][link] = False
-        self._update_feed_list()
+                feed_data["read_status"][link] = False
+
+        self._update_feed_tree()
         self._update_unread_label()
-        # If this feed is currently selected, refresh the article list
-        if title == self.currently_selected_feed_title:
-            self._display_articles()
+
+        # If this feed (or a parent folder) is currently selected, refresh articles
+        for sel_path, sel_is_folder in self._selected_items:
+            if feed_path == sel_path:
+                self._display_articles()
+                break
+            if sel_is_folder and feed_path[:len(sel_path)] == sel_path:
+                self._display_articles()
+                break
 
     def _on_refresh_progress(self, done, total):
         self.statusBar().showMessage(f"Refreshing feeds... ({done}/{total})")
@@ -679,45 +1183,96 @@ class MonoReader(QMainWindow):
 
     # --- UI Update Methods ---
 
-    def _update_feed_list(self):
-        current_title = self.currently_selected_feed_title
-        self.feed_list.blockSignals(True)
-        self.feed_list.clear()
-        select_item = None
-        for title in sorted(self.feeds.keys()):
-            unread = sum(
-                1 for v in self.feeds[title].get("read_status", {}).values() if not v
-            )
-            display = f"{title} ({unread})" if unread > 0 else title
-            item = QListWidgetItem(display)
-            item.setData(Qt.UserRole, title)
-            if unread > 0:
-                font = item.font()
-                font.setBold(True)
-                item.setFont(font)
-            # Set feed icon
-            if title not in self._icon_cache:
-                icon_b64 = self.feeds[title].get("icon", "")
-                if icon_b64:
-                    pixmap = QPixmap()
-                    pixmap.loadFromData(base64.b64decode(icon_b64))
-                    self._icon_cache[title] = QIcon(pixmap.scaled(16, 16, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                else:
-                    pixmap = QPixmap(16, 16)
-                    pixmap.fill(QColor(COLORS["fg_dim"]))
-                    self._icon_cache[title] = QIcon(pixmap)
-            item.setIcon(self._icon_cache[title])
-            self.feed_list.addItem(item)
-            if title == current_title:
-                select_item = item
-        self.feed_list.blockSignals(False)
-        if select_item:
-            self.feed_list.setCurrentItem(select_item)
+    def _update_feed_tree(self):
+        """Rebuild the QTreeWidget from self.feeds hierarchy."""
+        saved_selections = list(self._selected_items)
+
+        self.feed_tree.blockSignals(True)
+        self.feed_tree.clear()
+        self._build_tree_items(self.feeds, self.feed_tree)
+
+        # Restore selection
+        for sel_path, _ in saved_selections:
+            item = self._find_tree_item(sel_path)
+            if item:
+                item.setSelected(True)
+        self.feed_tree.blockSignals(False)
+
+    def _build_tree_items(self, node, parent):
+        """Recursively build QTreeWidgetItems."""
+        for name in sorted(node.keys()):
+            data = node[name]
+            if data.get("type") == "folder":
+                expanded = data.get("expanded", True)
+                arrow = "\u25bc" if expanded else "\u25b6"
+                unread = self._count_unread(data)
+                display = f"{arrow} {name} ({unread})" if unread > 0 else f"{arrow} {name}"
+                item = QTreeWidgetItem(parent, [display])
+                item.setData(0, Qt.UserRole, name)
+                item.setData(0, Qt.UserRole + 1, "folder")
+                if unread > 0:
+                    font = item.font(0)
+                    font.setBold(True)
+                    item.setFont(0, font)
+
+                # Build children
+                self._build_tree_items(data.get("children", {}), item)
+
+                # Expand/collapse based on saved state
+                item.setExpanded(expanded)
+            else:
+                # It's a feed
+                unread = sum(1 for v in data.get("read_status", {}).values() if not v)
+                display = f"{name} ({unread})" if unread > 0 else name
+                item = QTreeWidgetItem(parent, [display])
+                item.setData(0, Qt.UserRole, name)
+                item.setData(0, Qt.UserRole + 1, "feed")
+                if unread > 0:
+                    font = item.font(0)
+                    font.setBold(True)
+                    item.setFont(0, font)
+                # Set feed icon
+                if name not in self._icon_cache:
+                    icon_b64 = data.get("icon", "")
+                    if icon_b64:
+                        pixmap = QPixmap()
+                        pixmap.loadFromData(base64.b64decode(icon_b64))
+                        self._icon_cache[name] = QIcon(pixmap.scaled(22, 22, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    else:
+                        pixmap = QPixmap(22, 22)
+                        pixmap.fill(QColor(COLORS["fg_dim"]))
+                        self._icon_cache[name] = QIcon(pixmap)
+                item.setIcon(0, self._icon_cache[name])
+
+    def _find_tree_item(self, path_list):
+        """Find a QTreeWidgetItem by path list."""
+        if not path_list:
+            return None
+        parent = self.feed_tree.invisibleRootItem()
+        for name in path_list:
+            found = None
+            for i in range(parent.childCount()):
+                child = parent.child(i)
+                if child.data(0, Qt.UserRole) == name:
+                    found = child
+                    break
+            if found is None:
+                return None
+            parent = found
+        return parent
+
+    def _get_item_path(self, item):
+        """Get the path list for a QTreeWidgetItem."""
+        path = []
+        while item:
+            path.insert(0, item.data(0, Qt.UserRole))
+            item = item.parent()
+        return path
 
     def _update_unread_label(self):
         total = sum(
             1
-            for data in self.feeds.values()
+            for _, data in self._iter_all_feeds()
             for v in data.get("read_status", {}).values()
             if not v
         )
@@ -728,30 +1283,52 @@ class MonoReader(QMainWindow):
         self.article_list.clear()
         self.current_entries = []
 
-        if not self.currently_selected_feed_title:
+        if not self._selected_items:
             self.article_list.blockSignals(False)
             return
 
-        feed_data = self.feeds.get(self.currently_selected_feed_title, {})
-        entries = feed_data.get("entries", [])
+        # Collect entries from all selected items, deduplicating by feed path
+        entries_with_source = []
+        seen_feed_paths = set()
+        for sel_path, sel_is_folder in self._selected_items:
+            node = self._get_node(sel_path)
+            if not node:
+                continue
+            if sel_is_folder:
+                for feed_path, feed_data in self._iter_all_feeds(
+                    node.get("children", {}), sel_path
+                ):
+                    fp_key = tuple(feed_path)
+                    if fp_key not in seen_feed_paths:
+                        seen_feed_paths.add(fp_key)
+                        for entry in feed_data.get("entries", []):
+                            entries_with_source.append((entry, feed_path, feed_data))
+            else:
+                fp_key = tuple(sel_path)
+                if fp_key not in seen_feed_paths:
+                    seen_feed_paths.add(fp_key)
+                    for entry in node.get("entries", []):
+                        entries_with_source.append((entry, sel_path, node))
 
         # Sort by date descending
         try:
-            entries = sorted(
-                entries,
-                key=lambda e: e.get("published_parsed", (0,) * 9),
+            entries_with_source.sort(
+                key=lambda x: x[0].get("published_parsed", (0,) * 9),
                 reverse=True,
             )
         except Exception:
             pass
-        self.current_entries = entries
 
-        read_status = feed_data.get("read_status", {})
+        self.current_entries = []
         select_item = None
-        for entry in entries:
+        for entry, feed_path, feed_data in entries_with_source:
             link = entry.get("link", "")
             title = entry.get("title", "No Title")
+            read_status = feed_data.get("read_status", {})
             is_read = read_status.get(link, False)
+
+            # Attach source path to entry for read-status updates
+            entry["_source_path"] = feed_path
 
             indicator = "  " if is_read else "\u2022 "
             item = QListWidgetItem(f"{indicator}{title}")
@@ -763,6 +1340,7 @@ class MonoReader(QMainWindow):
             else:
                 item.setForeground(QColor(COLORS["fg_normal"]))
             self.article_list.addItem(item)
+            self.current_entries.append(entry)
             if link == self.currently_selected_article_link:
                 select_item = item
 
@@ -772,13 +1350,18 @@ class MonoReader(QMainWindow):
 
     # --- Event Handlers ---
 
-    def _on_feed_selected(self, current, previous):
-        if not current:
+    def _on_tree_selection_changed(self):
+        selected = self.feed_tree.selectedItems()
+        new_items = []
+        for item in selected:
+            path = self._get_item_path(item)
+            is_folder = (item.data(0, Qt.UserRole + 1) == "folder")
+            new_items.append((path, is_folder))
+
+        if new_items == self._selected_items:
             return
-        title = current.data(Qt.UserRole)
-        if title == self.currently_selected_feed_title:
-            return
-        self.currently_selected_feed_title = title
+
+        self._selected_items = new_items
         self.currently_selected_article_link = None
         self.content_view.clear()
         self._display_articles()
@@ -789,26 +1372,7 @@ class MonoReader(QMainWindow):
         link = current.data(Qt.UserRole)
         self.currently_selected_article_link = link
 
-        # Mark as read
-        feed_title = self.currently_selected_feed_title
-        if feed_title and link:
-            rs = self.feeds[feed_title].get("read_status", {})
-            if link in rs and not rs[link]:
-                rs[link] = True
-                # Update item appearance
-                current.setForeground(QColor(COLORS["fg_normal"]))
-                font = current.font()
-                font.setBold(False)
-                current.setFont(font)
-                # Remove unread indicator
-                text = current.text()
-                if text.startswith("\u2022 "):
-                    current.setText("  " + text[2:])
-                self._update_feed_list()
-                self._update_unread_label()
-                self._schedule_save()
-
-        # Find the entry and load content
+        # Find the entry
         entry = None
         for e in self.current_entries:
             if e.get("link") == link:
@@ -817,6 +1381,27 @@ class MonoReader(QMainWindow):
         if not entry:
             return
 
+        # Mark as read using source path
+        source_path = entry.get("_source_path")
+        if source_path and link:
+            feed_data = self._get_node(source_path)
+            if feed_data and feed_data.get("type") != "folder":
+                rs = feed_data.get("read_status", {})
+                if link in rs and not rs[link]:
+                    rs[link] = True
+                    # Update item appearance
+                    current.setForeground(QColor(COLORS["fg_normal"]))
+                    font = current.font()
+                    font.setBold(False)
+                    current.setFont(font)
+                    text = current.text()
+                    if text.startswith("\u2022 "):
+                        current.setText("  " + text[2:])
+                    self._update_feed_tree()
+                    self._update_unread_label()
+                    self._schedule_save()
+
+        # Load content
         self.content_view.setHtml(
             f"<html><body style='background:{COLORS['bg_dark']};color:{COLORS['fg_dim']};font-family:Courier New;padding:16px;'>"
             f"<p>Loading...</p></body></html>"
@@ -827,7 +1412,6 @@ class MonoReader(QMainWindow):
         self._start_worker(self._content_worker)
 
     def _on_content_ready(self, link, html):
-        # Discard stale content
         if link != self.currently_selected_article_link:
             return
         self.content_view.setHtml(html)
@@ -835,6 +1419,176 @@ class MonoReader(QMainWindow):
     def open_in_browser(self):
         if self.currently_selected_article_link:
             webbrowser.open(self.currently_selected_article_link)
+
+    # --- Context Menu ---
+
+    def _show_context_menu(self, pos):
+        item = self.feed_tree.itemAt(pos)
+        if not item:
+            return
+        path = self._get_item_path(item)
+        node_type = item.data(0, Qt.UserRole + 1)
+        name = item.data(0, Qt.UserRole)
+
+        menu = QMenu(self)
+
+        if node_type == "folder":
+            menu.addAction("Rename Folder", lambda: self._rename_node(path, name))
+            if name != "Uncategorized":
+                menu.addAction("Delete Folder", lambda: self._delete_folder(path, name))
+        else:
+            menu.addAction("Rename Feed", lambda: self._rename_node(path, name))
+            menu.addAction("Delete Feed", lambda: self._delete_feed(path, name))
+
+        menu.exec(self.feed_tree.viewport().mapToGlobal(pos))
+
+    def _rename_node(self, path, old_name):
+        parent_dict = self._get_parent_node(path)
+        existing = [k for k in parent_dict.keys() if k != old_name]
+
+        dialog = RenameDialog(self, old_name, existing)
+        if dialog.exec() == QDialog.Accepted:
+            new_name = dialog.get_name()
+            if new_name == old_name:
+                return
+            # Reinsert with new key, preserving order
+            node_data = parent_dict.pop(old_name)
+            parent_dict[new_name] = node_data
+            # Update icon cache if it's a feed
+            if old_name in self._icon_cache:
+                self._icon_cache[new_name] = self._icon_cache.pop(old_name)
+            # Update selections if the renamed node is in any selected path
+            for i, (sel_path, sel_is_folder) in enumerate(self._selected_items):
+                if len(sel_path) >= len(path) and sel_path[:len(path)] == path:
+                    sel_path[len(path) - 1] = new_name
+            self._update_feed_tree()
+            self._schedule_save()
+
+    def _delete_folder(self, path, name):
+        reply = QMessageBox.question(
+            self, "Delete Folder",
+            f'Delete folder "{name}"?\nFeeds inside will be moved to Uncategorized.',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        parent_dict = self._get_parent_node(path)
+        folder_data = parent_dict.get(name)
+        if not folder_data or folder_data.get("type") != "folder":
+            return
+
+        # Move all children (feeds and subfolders) to Uncategorized
+        children = folder_data.get("children", {})
+        uncat = self.feeds["Uncategorized"]["children"]
+        for child_name, child_data in children.items():
+            if child_name not in uncat:
+                uncat[child_name] = child_data
+            else:
+                # Rename to avoid collision
+                suffix = 2
+                new_name = f"{child_name} ({suffix})"
+                while new_name in uncat:
+                    suffix += 1
+                    new_name = f"{child_name} ({suffix})"
+                uncat[new_name] = child_data
+
+        del parent_dict[name]
+        self._selected_items = []
+        self._update_feed_tree()
+        self._update_unread_label()
+        self._schedule_save()
+
+    def _delete_feed(self, path, name):
+        reply = QMessageBox.question(
+            self, "Delete Feed",
+            f'Delete feed "{name}"?',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        parent_dict = self._get_parent_node(path)
+        if name in parent_dict:
+            del parent_dict[name]
+            self._icon_cache.pop(name, None)
+            self._selected_items = []
+            self.article_list.clear()
+            self.content_view.clear()
+            self._update_feed_tree()
+            self._update_unread_label()
+            self._schedule_save()
+
+    # --- Folder Expansion Tracking ---
+
+    def _on_folder_expanded(self, item):
+        path = self._get_item_path(item)
+        node = self._get_node(path)
+        if node and node.get("type") == "folder":
+            node["expanded"] = True
+            # Update display text to use down arrow
+            name = item.data(0, Qt.UserRole)
+            unread = self._count_unread(node)
+            display = f"\u25bc {name} ({unread})" if unread > 0 else f"\u25bc {name}"
+            item.setText(0, display)
+            self._schedule_save()
+
+    def _on_folder_collapsed(self, item):
+        path = self._get_item_path(item)
+        node = self._get_node(path)
+        if node and node.get("type") == "folder":
+            node["expanded"] = False
+            # Update display text to use right arrow
+            name = item.data(0, Qt.UserRole)
+            unread = self._count_unread(node)
+            display = f"\u25b6 {name} ({unread})" if unread > 0 else f"\u25b6 {name}"
+            item.setText(0, display)
+            self._schedule_save()
+
+    # --- Drag and Drop ---
+
+    def _on_item_moved(self):
+        """Handle a drag-and-drop move from FeedTreeWidget."""
+        if not hasattr(self.feed_tree, '_pending_move'):
+            return
+        source_paths, dest_folder_path = self.feed_tree._pending_move
+        del self.feed_tree._pending_move
+
+        # Resolve destination container
+        if dest_folder_path:
+            dest_node = self._get_node(dest_folder_path)
+            if not dest_node or dest_node.get("type") != "folder":
+                return
+            dest_children = dest_node.setdefault("children", {})
+        else:
+            dest_children = self.feeds
+
+        new_selected = []
+        for source_path in source_paths:
+            name = source_path[-1]
+
+            source_parent = self._get_parent_node(source_path)
+            if name not in source_parent:
+                continue
+            node_data = source_parent.pop(name)
+
+            # Handle name collision at destination
+            final_name = name
+            if final_name in dest_children:
+                suffix = 2
+                while f"{name} ({suffix})" in dest_children:
+                    suffix += 1
+                final_name = f"{name} ({suffix})"
+            dest_children[final_name] = node_data
+
+            new_path = dest_folder_path + [final_name]
+            is_folder = (node_data.get("type") == "folder")
+            new_selected.append((new_path, is_folder))
+
+        self._selected_items = new_selected
+        self._update_feed_tree()
+        self._update_unread_label()
+        self._schedule_save()
 
     # --- Timer Methods ---
 
