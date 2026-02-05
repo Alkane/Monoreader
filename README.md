@@ -1,0 +1,2 @@
+# Monoreader
+Monocromatic RSS Reader
