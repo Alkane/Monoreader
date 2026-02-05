@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python:*)",
+      "Bash(python3:*)",
+      "Bash(pip install:*)",
+      "Bash(QT_QPA_PLATFORM=offscreen timeout 5 python3:*)",
+      "Bash(QT_QPA_PLATFORM=offscreen timeout 8 python3:*)",
+      "Bash(echo:*)"
+    ]
+  }
+}
